@@ -1,0 +1,1 @@
+{"name":"Meeting Recording Analyzer","description":"Analyzes meeting audio recordings using Gemini 3.7 Flash with high thinking and high media resolution to produce detailed summaries and person-by-person action points.","requestFramePermissions":[],"majorCapabilities":["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]}
