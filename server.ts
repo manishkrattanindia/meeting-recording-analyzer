@@ -16,7 +16,7 @@ const AUTH_USERNAME = process.env.AUTH_USERNAME || "admin";
 const AUTH_PASSWORD = process.env.AUTH_PASSWORD || "admin123";
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3050;
 
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
