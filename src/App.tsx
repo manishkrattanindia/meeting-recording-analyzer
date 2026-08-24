@@ -9,10 +9,14 @@ import { AudioFilesCard } from './components/AudioFilesCard';
 import { ContextFilesCard } from './components/ContextFilesCard';
 import { OutputViewer } from './components/OutputViewer';
 import { AnalysisProgress } from './components/AnalysisProgress';
+import { LoginPage } from './components/LoginPage';
+import { useAuth, getAuthHeader } from './hooks/useAuth';
 import { AudioFileItem, ContextFileItem, AnalysisResponse } from './types';
-import { AlertCircle, FileAudio, CheckCircle2 } from 'lucide-react';
+import { AlertCircle, FileAudio, LogOut } from 'lucide-react';
 
 export default function App() {
+  const { isAuthenticated, isLoading: authLoading, username, login, logout } = useAuth();
+
   const [files, setFiles] = useState<AudioFileItem[]>([]);
   const [selectedFile, setSelectedFile] = useState<AudioFileItem | null>(null);
   const [isUploading, setIsUploading] = useState(false);
@@ -30,10 +34,27 @@ export default function App() {
   const [activeContextFiles, setActiveContextFiles] = useState<string[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Helper for authenticated fetch
+  const authFetch = useCallback(async (url: string, options: RequestInit = {}) => {
+    const headers: Record<string, string> = {
+      ...(options.headers as Record<string, string> || {}),
+      Authorization: getAuthHeader(),
+    };
+    const res = await fetch(url, { ...options, headers });
+
+    // If we get 401, force logout
+    if (res.status === 401) {
+      logout();
+      throw new Error('Session expired. Please login again.');
+    }
+
+    return res;
+  }, [logout]);
+
   // Fetch audio files from backend
   const fetchAudioFiles = useCallback(async () => {
     try {
-      const res = await fetch('/api/audio-files');
+      const res = await authFetch('/api/audio-files');
       const data = await res.json();
       if (data.success && Array.isArray(data.files)) {
         setFiles(data.files);
@@ -47,12 +68,12 @@ export default function App() {
     } catch (err: any) {
       console.error('Error fetching audio files:', err);
     }
-  }, []);
+  }, [authFetch]);
 
   // Fetch context files from backend
   const fetchContextFiles = useCallback(async () => {
     try {
-      const res = await fetch('/api/context-files');
+      const res = await authFetch('/api/context-files');
       const data = await res.json();
       if (data.success && Array.isArray(data.files)) {
         setContextFiles(data.files);
@@ -69,13 +90,15 @@ export default function App() {
     } catch (err: any) {
       console.error('Error fetching context files:', err);
     }
-  }, []);
+  }, [authFetch]);
 
-  // Initial load
+  // Initial load - only fetch when authenticated
   useEffect(() => {
-    fetchAudioFiles();
-    fetchContextFiles();
-  }, [fetchAudioFiles, fetchContextFiles]);
+    if (isAuthenticated) {
+      fetchAudioFiles();
+      fetchContextFiles();
+    }
+  }, [isAuthenticated, fetchAudioFiles, fetchContextFiles]);
 
   // Handle direct audio file upload
   const handleFileUpload = async (file: File) => {
@@ -85,7 +108,7 @@ export default function App() {
     formData.append('audio', file);
 
     try {
-      const res = await fetch('/api/upload-recording', {
+      const res = await authFetch('/api/upload-recording', {
         method: 'POST',
         body: formData,
       });
@@ -119,7 +142,7 @@ export default function App() {
     }
 
     try {
-      const res = await fetch('/api/upload-context', {
+      const res = await authFetch('/api/upload-context', {
         method: 'POST',
         body: formData,
       });
@@ -147,7 +170,7 @@ export default function App() {
   // Handle delete context file
   const handleDeleteContextFile = async (filePath: string) => {
     try {
-      const res = await fetch('/api/delete-context-file', {
+      const res = await authFetch('/api/delete-context-file', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath }),
@@ -196,7 +219,7 @@ export default function App() {
     setActiveContextFiles(selectedContextNames);
 
     try {
-      const response = await fetch('/api/analyze-recording/stream', {
+      const response = await authFetch('/api/analyze-recording/stream', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -292,9 +315,46 @@ export default function App() {
     }
   };
 
+  // Show loading spinner while checking auth
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <div className="flex flex-col items-center gap-3">
+          <svg className="animate-spin w-8 h-8 text-indigo-600" viewBox="0 0 24 24" fill="none">
+            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+          </svg>
+          <p className="text-sm text-slate-500">Checking authentication...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Show login page if not authenticated
+  if (!isAuthenticated) {
+    return <LoginPage onLoginSuccess={login} />;
+  }
+
+  // Authenticated - show dashboard
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800 flex flex-col font-sans selection:bg-indigo-500 selection:text-white">
       <Header />
+
+      {/* User bar with logout */}
+      <div className="bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8">
+        <div className="max-w-7xl mx-auto flex items-center justify-end py-2 gap-3">
+          <span className="text-xs text-slate-500">
+            Signed in as <span className="font-semibold text-slate-700">{username}</span>
+          </span>
+          <button
+            onClick={logout}
+            className="flex items-center gap-1.5 text-xs text-slate-500 hover:text-red-600 font-medium transition-colors cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign Out
+          </button>
+        </div>
+      </div>
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-7 min-w-0">
         {/* Error Alert */}
@@ -424,4 +484,3 @@ export default function App() {
     </div>
   );
 }
-

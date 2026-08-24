@@ -4,15 +4,86 @@ import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import multer from "multer";
+import jwt from "jsonwebtoken";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 dotenv.config();
+
+// --- Authentication Configuration ---
+const JWT_SECRET = process.env.JWT_SECRET || "meeting-analyzer-secret-key-change-in-production";
+const JWT_EXPIRY = "7d"; // Token expires in 7 days
+const AUTH_USERNAME = process.env.AUTH_USERNAME || "admin";
+const AUTH_PASSWORD = process.env.AUTH_PASSWORD || "admin123";
 
 const app = express();
 const PORT = 3000;
 
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+
+// --- Authentication Middleware ---
+function authMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ success: false, error: "Authentication required." });
+  }
+
+  const token = authHeader.split(" ")[1];
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    (req as any).user = decoded;
+    next();
+  } catch (err: any) {
+    return res.status(401).json({ success: false, error: "Invalid or expired token. Please login again." });
+  }
+}
+
+// --- Login Endpoint (public) ---
+app.post("/api/auth/login", (req, res) => {
+  const { username, password } = req.body;
+
+  if (!username || !password) {
+    return res.status(400).json({ success: false, error: "Username and password are required." });
+  }
+
+  if (username !== AUTH_USERNAME || password !== AUTH_PASSWORD) {
+    return res.status(401).json({ success: false, error: "Invalid username or password." });
+  }
+
+  const token = jwt.sign({ username, loginAt: Date.now() }, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+
+  return res.json({
+    success: true,
+    token,
+    expiresIn: JWT_EXPIRY,
+    username,
+  });
+});
+
+// --- Token Verification Endpoint (public) ---
+app.get("/api/auth/verify", (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ success: false, error: "No token provided." });
+  }
+
+  const token = authHeader.split(" ")[1];
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET) as any;
+    return res.json({ success: true, username: decoded.username });
+  } catch (err: any) {
+    return res.status(401).json({ success: false, error: "Token expired or invalid." });
+  }
+});
+
+// --- Protect all /api/* routes except auth ---
+app.use("/api", (req, res, next) => {
+  // Allow auth routes through without token
+  if (req.path.startsWith("/auth/")) {
+    return next();
+  }
+  authMiddleware(req, res, next);
+});
 
 // Initialize Gemini Client
 function getGeminiClient(): GoogleGenAI {
