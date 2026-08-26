@@ -14,15 +14,25 @@ import {
   ChevronDown,
   ChevronUp,
   Music2,
-  FolderOpen
+  FolderOpen,
+  Trash2
 } from 'lucide-react';
+
+interface UploadProgress {
+  percent: number;
+  loaded: number;
+  total: number;
+  speed: number;
+}
 
 interface AudioFilesCardProps {
   files: AudioFileItem[];
   selectedFile: AudioFileItem | null;
   onSelectFile: (file: AudioFileItem) => void;
   onFileUpload: (file: File) => Promise<void>;
+  onDeleteAudioFile: (filePath: string) => Promise<void>;
   isUploading: boolean;
+  uploadProgress?: UploadProgress | null;
   onStartAnalysis: () => void;
   isAnalyzing: boolean;
   onRefresh?: () => void;
@@ -35,7 +45,9 @@ export const AudioFilesCard: React.FC<AudioFilesCardProps> = ({
   selectedFile,
   onSelectFile,
   onFileUpload,
+  onDeleteAudioFile,
   isUploading,
+  uploadProgress,
   onStartAnalysis,
   isAnalyzing,
   onRefresh,
@@ -45,8 +57,23 @@ export const AudioFilesCard: React.FC<AudioFilesCardProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [showRecentFiles, setShowRecentFiles] = useState(false);
+  const [deletingPath, setDeletingPath] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Format bytes to human readable
+  const formatBytes = (bytes: number): string => {
+    if (bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
+  };
+
+  const formatSpeed = (bytesPerSec: number): string => {
+    if (bytesPerSec === 0) return '0 B/s';
+    return `${formatBytes(bytesPerSec)}/s`;
+  };
 
   const togglePlay = () => {
     if (!audioRef.current) return;
@@ -164,9 +191,29 @@ export const AudioFilesCard: React.FC<AudioFilesCardProps> = ({
               <h3 className="text-sm font-bold text-slate-900 mb-1">
                 Uploading Recording...
               </h3>
-              <p className="text-xs text-slate-500">
-                Saving audio and preparing for Gemini analysis
-              </p>
+              {uploadProgress ? (
+                <div className="w-full max-w-xs space-y-2 mt-2">
+                  {/* Progress bar */}
+                  <div className="w-full bg-slate-200 rounded-full h-2.5 overflow-hidden">
+                    <div
+                      className="bg-indigo-600 h-2.5 rounded-full transition-all duration-300 ease-out"
+                      style={{ width: `${uploadProgress.percent}%` }}
+                    />
+                  </div>
+                  {/* Progress details */}
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span className="font-semibold text-indigo-700">{uploadProgress.percent}%</span>
+                    <span>{formatBytes(uploadProgress.loaded)} / {formatBytes(uploadProgress.total)}</span>
+                  </div>
+                  <p className="text-xs text-slate-500 text-center">
+                    Speed: <span className="font-medium text-slate-700">{formatSpeed(uploadProgress.speed)}</span>
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">
+                  Preparing upload...
+                </p>
+              )}
             </div>
           ) : (
             <div className="flex flex-col items-center justify-center">
@@ -231,6 +278,25 @@ export const AudioFilesCard: React.FC<AudioFilesCardProps> = ({
                 </div>
 
                 <div className="shrink-0 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!isAnalyzing && selectedFile) {
+                        setDeletingPath(selectedFile.relativePath);
+                        onDeleteAudioFile(selectedFile.relativePath).finally(() => setDeletingPath(null));
+                      }
+                    }}
+                    disabled={isAnalyzing || deletingPath === selectedFile.relativePath}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 cursor-pointer"
+                    title="Delete recording"
+                  >
+                    {deletingPath === selectedFile.relativePath ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3 h-3" />
+                    )}
+                    <span>Delete</span>
+                  </button>
                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
                     <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                     <span>Selected</span>
@@ -286,7 +352,7 @@ export const AudioFilesCard: React.FC<AudioFilesCardProps> = ({
 
               <audio
                 ref={audioRef}
-                src={`/api/audio-stream?path=${encodeURIComponent(selectedFile.relativePath)}`}
+                src={`/api/audio-stream?path=${encodeURIComponent(selectedFile.relativePath)}&token=${encodeURIComponent(localStorage.getItem('meeting_analyzer_token') || '')}`}
                 onEnded={handleAudioEnded}
                 onPause={() => setIsPlaying(false)}
                 onPlay={() => setIsPlaying(true)}
@@ -316,11 +382,12 @@ export const AudioFilesCard: React.FC<AudioFilesCardProps> = ({
               <div className="mt-2.5 space-y-1.5 max-h-48 overflow-y-auto custom-scrollbar">
                 {files.map((file) => {
                   const isSelected = selectedFile?.relativePath === file.relativePath;
+                  const isDeleting = deletingPath === file.relativePath;
                   return (
                     <div
                       key={file.relativePath}
                       onClick={() => {
-                        if (!isAnalyzing) {
+                        if (!isAnalyzing && !isDeleting) {
                           onSelectFile(file);
                           setIsPlaying(false);
                         }
@@ -337,9 +404,29 @@ export const AudioFilesCard: React.FC<AudioFilesCardProps> = ({
                           {file.name}
                         </span>
                       </div>
-                      <span className="text-[11px] text-slate-400 shrink-0 font-mono">
-                        {file.sizeFormatted}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[11px] text-slate-400 font-mono">
+                          {file.sizeFormatted}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isDeleting || isAnalyzing) return;
+                            setDeletingPath(file.relativePath);
+                            onDeleteAudioFile(file.relativePath).finally(() => setDeletingPath(null));
+                          }}
+                          disabled={isDeleting || isAnalyzing}
+                          className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors disabled:opacity-40 cursor-pointer"
+                          title="Delete recording"
+                        >
+                          {isDeleting ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-red-500" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
                     </div>
                   );
                 })}

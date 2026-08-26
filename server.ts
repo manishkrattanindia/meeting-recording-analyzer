@@ -23,12 +23,20 @@ app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
 // --- Authentication Middleware ---
 function authMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
+  // Support token via Authorization header or query param (for <audio>/<video> elements)
+  let token: string | undefined;
+
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    token = authHeader.split(" ")[1];
+  } else if (req.query.token) {
+    token = req.query.token as string;
+  }
+
+  if (!token) {
     return res.status(401).json({ success: false, error: "Authentication required." });
   }
 
-  const token = authHeader.split(" ")[1];
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
     (req as any).user = decoded;
@@ -119,7 +127,7 @@ function getAudioMimeType(filePath: string): string {
     case ".m4p":
       return "audio/mp4";
     case ".mp3":
-      return "audio/mp3";
+      return "audio/mpeg";
     case ".wav":
       return "audio/wav";
     case ".aac":
@@ -291,7 +299,7 @@ const audioStorage = multer.diskStorage({
 const uploadAudio = multer({
   storage: audioStorage,
   limits: {
-    fileSize: 250 * 1024 * 1024, // 250MB limit
+    fileSize: 300 * 1024 * 1024, // 300MB limit
   },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
@@ -457,6 +465,31 @@ app.post("/api/delete-context-file", (req, res) => {
       fs.unlinkSync(absPath);
     }
     return res.json({ success: true, message: "Context PDF file deleted successfully." });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 5b. Delete audio recording file
+app.post("/api/delete-recording", (req, res) => {
+  try {
+    const { filePath } = req.body;
+    if (!filePath) {
+      return res.status(400).json({ success: false, error: "filePath is required." });
+    }
+    const safePath = path.normalize(filePath).replace(/^(\.\.[\/\\])+/, "");
+    const absPath = path.resolve(process.cwd(), safePath);
+
+    // Verify the file has an audio extension before deleting
+    const ext = path.extname(absPath).toLowerCase();
+    if (!AUDIO_EXTENSIONS.has(ext)) {
+      return res.status(400).json({ success: false, error: "File is not a recognized audio file." });
+    }
+
+    if (fs.existsSync(absPath)) {
+      fs.unlinkSync(absPath);
+    }
+    return res.json({ success: true, message: "Audio recording deleted successfully." });
   } catch (error: any) {
     return res.status(500).json({ success: false, error: error.message });
   }

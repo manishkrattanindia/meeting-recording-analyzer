@@ -20,6 +20,7 @@ export default function App() {
   const [files, setFiles] = useState<AudioFileItem[]>([]);
   const [selectedFile, setSelectedFile] = useState<AudioFileItem | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ percent: number; loaded: number; total: number; speed: number } | null>(null);
 
   // Context files state
   const [contextFiles, setContextFiles] = useState<ContextFileItem[]>([]);
@@ -100,23 +101,54 @@ export default function App() {
     }
   }, [isAuthenticated, fetchAudioFiles, fetchContextFiles]);
 
-  // Handle direct audio file upload
+  // Handle direct audio file upload with progress tracking
   const handleFileUpload = async (file: File) => {
     setIsUploading(true);
+    setUploadProgress({ percent: 0, loaded: 0, total: file.size, speed: 0 });
     setErrorMessage(null);
+
     const formData = new FormData();
     formData.append('audio', file);
 
     try {
-      const res = await authFetch('/api/upload-recording', {
-        method: 'POST',
-        body: formData,
-      });
+      const data = await new Promise<any>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        let startTime = Date.now();
 
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to upload audio file.');
-      }
+        xhr.upload.addEventListener('progress', (e) => {
+          if (e.lengthComputable) {
+            const percent = Math.round((e.loaded / e.total) * 100);
+            const elapsed = (Date.now() - startTime) / 1000; // seconds
+            const speed = elapsed > 0 ? e.loaded / elapsed : 0; // bytes per second
+            setUploadProgress({ percent, loaded: e.loaded, total: e.total, speed });
+          }
+        });
+
+        xhr.addEventListener('load', () => {
+          try {
+            const response = JSON.parse(xhr.responseText);
+            if (xhr.status >= 200 && xhr.status < 300 && response.success) {
+              resolve(response);
+            } else {
+              reject(new Error(response.error || 'Failed to upload audio file.'));
+            }
+          } catch {
+            reject(new Error('Invalid server response.'));
+          }
+        });
+
+        xhr.addEventListener('error', () => {
+          reject(new Error('Network error during upload.'));
+        });
+
+        xhr.addEventListener('abort', () => {
+          reject(new Error('Upload was cancelled.'));
+        });
+
+        xhr.open('POST', '/api/upload-recording');
+        xhr.setRequestHeader('Authorization', getAuthHeader());
+        xhr.send(formData);
+      });
 
       await fetchAudioFiles();
       if (data.file) {
@@ -127,6 +159,7 @@ export default function App() {
       setErrorMessage(err.message || 'An error occurred while uploading the audio recording.');
     } finally {
       setIsUploading(false);
+      setUploadProgress(null);
     }
   };
 
@@ -184,6 +217,29 @@ export default function App() {
     } catch (err: any) {
       console.error('Delete context error:', err);
       setErrorMessage(err.message || 'Failed to delete context file.');
+    }
+  };
+
+  // Handle delete audio recording file
+  const handleDeleteAudioFile = async (filePath: string) => {
+    try {
+      const res = await authFetch('/api/delete-recording', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to delete audio file.');
+      }
+      // If the deleted file was selected, clear selection
+      if (selectedFile?.relativePath === filePath) {
+        setSelectedFile(null);
+      }
+      await fetchAudioFiles();
+    } catch (err: any) {
+      console.error('Delete audio error:', err);
+      setErrorMessage(err.message || 'Failed to delete audio file.');
     }
   };
 
@@ -384,7 +440,9 @@ export default function App() {
               selectedFile={selectedFile}
               onSelectFile={setSelectedFile}
               onFileUpload={handleFileUpload}
+              onDeleteAudioFile={handleDeleteAudioFile}
               isUploading={isUploading}
+              uploadProgress={uploadProgress}
               onRefresh={fetchAudioFiles}
               onStartAnalysis={handleStartAnalysis}
               isAnalyzing={isAnalyzing}
