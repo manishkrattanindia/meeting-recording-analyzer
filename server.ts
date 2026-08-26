@@ -5,6 +5,7 @@ import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import multer from "multer";
 import jwt from "jsonwebtoken";
+import { execFile } from "child_process";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 dotenv.config();
@@ -18,8 +19,18 @@ const AUTH_PASSWORD = process.env.AUTH_PASSWORD || "admin123";
 const app = express();
 const PORT = Number(process.env.PORT) || 3050;
 
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+app.use(express.json({ limit: "300mb" }));
+app.use(express.urlencoded({ extended: true, limit: "300mb" }));
+
+// Increase default request timeout for large uploads
+app.use((req, res, next) => {
+  // Set 10 minute timeout for upload endpoints
+  if (req.path.includes('/upload')) {
+    req.setTimeout(600000); // 10 minutes
+    res.setTimeout(600000);
+  }
+  next();
+});
 
 // --- Authentication Middleware ---
 function authMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
@@ -347,6 +358,50 @@ const uploadContext = multer({
   },
 });
 
+// --- Video Upload Configuration ---
+const VIDEOS_DIR = path.join(process.cwd(), "videos_temp");
+if (!fs.existsSync(VIDEOS_DIR)) {
+  fs.mkdirSync(VIDEOS_DIR, { recursive: true });
+}
+
+const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi", ".flv", ".wmv", ".m4v"]);
+
+const videoStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    if (!fs.existsSync(VIDEOS_DIR)) {
+      fs.mkdirSync(VIDEOS_DIR, { recursive: true });
+    }
+    cb(null, VIDEOS_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const originalName = file.originalname;
+    const ext = path.extname(originalName).toLowerCase();
+    const baseName = path.basename(originalName, ext).replace(/[^a-zA-Z0-9_\- ]/g, "_");
+    let finalName = `${baseName}${ext}`;
+    let counter = 1;
+    while (fs.existsSync(path.join(VIDEOS_DIR, finalName))) {
+      finalName = `${baseName}_${counter}${ext}`;
+      counter++;
+    }
+    cb(null, finalName);
+  },
+});
+
+const uploadVideo = multer({
+  storage: videoStorage,
+  limits: {
+    fileSize: 2 * 1024 * 1024 * 1024, // 2GB limit for video
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (VIDEO_EXTENSIONS.has(ext) || file.mimetype.startsWith("video/")) {
+      cb(null, true);
+    } else {
+      cb(new Error(`Unsupported file type: ${ext}. Please upload a video file (.mp4, .mov, .webm, .mkv, .avi)`));
+    }
+  },
+});
+
 // 1. Upload audio recording endpoint
 app.post("/api/upload-recording", (req, res) => {
   uploadAudio.single("audio")(req, res, (err: any) => {
@@ -495,7 +550,107 @@ app.post("/api/delete-recording", (req, res) => {
   }
 });
 
-// 6. Stream audio for client-side playback
+// 6. Upload video and extract audio
+app.post("/api/upload-video", (req, res) => {
+  uploadVideo.single("video")(req, res, (err: any) => {
+    if (err) {
+      console.error("Video upload error:", err);
+      return res.status(400).json({ success: false, error: err.message || "Failed to upload video file." });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ success: false, error: "No video file was uploaded." });
+    }
+
+    const videoPath = req.file.path;
+    const videoBaseName = path.basename(req.file.filename, path.extname(req.file.filename));
+    const audioFileName = `${videoBaseName}_extracted.mp3`;
+    const audioOutputPath = path.join(RECORDINGS_DIR, audioFileName);
+
+    // Extract audio using ffmpeg
+    const ffmpegArgs = [
+      "-i", videoPath,
+      "-vn",              // no video
+      "-acodec", "libmp3lame",
+      "-ab", "192k",      // 192kbps bitrate
+      "-ar", "44100",     // 44.1kHz sample rate
+      "-y",               // overwrite output
+      audioOutputPath
+    ];
+
+    execFile("ffmpeg", ffmpegArgs, { maxBuffer: 10 * 1024 * 1024 }, (error, _stdout, stderr) => {
+      // Clean up the temp video file regardless of outcome
+      try {
+        if (fs.existsSync(videoPath)) {
+          fs.unlinkSync(videoPath);
+        }
+      } catch (cleanupErr) {
+        console.error("Failed to clean up video file:", cleanupErr);
+      }
+
+      if (error) {
+        console.error("FFmpeg error:", error.message);
+        console.error("FFmpeg stderr:", stderr);
+        return res.status(500).json({
+          success: false,
+          error: "Failed to extract audio from video. Ensure ffmpeg is installed on the server.",
+        });
+      }
+
+      // Return the extracted audio file info
+      try {
+        const stats = fs.statSync(audioOutputPath);
+        const ext = path.extname(audioFileName).toLowerCase();
+        const relPath = path.relative(process.cwd(), audioOutputPath);
+
+        const fileInfo: DiscoveredFile = {
+          name: audioFileName,
+          relativePath: relPath,
+          absolutePath: audioOutputPath,
+          sizeBytes: stats.size,
+          sizeFormatted: formatBytes(stats.size),
+          modifiedAt: stats.mtime.toISOString(),
+          extension: ext,
+          isM4a: ext === ".m4a",
+        };
+
+        return res.json({
+          success: true,
+          file: fileInfo,
+          message: `Audio extracted from "${req.file!.originalname}" successfully.`,
+        });
+      } catch (statErr: any) {
+        return res.status(500).json({ success: false, error: statErr.message || "Failed to read extracted audio file." });
+      }
+    });
+  });
+});
+
+// 7. Download extracted audio file
+app.get("/api/download-audio", (req, res) => {
+  try {
+    const relPath = req.query.path as string;
+    if (!relPath) {
+      return res.status(400).json({ success: false, error: "path query parameter is required." });
+    }
+
+    const safePath = path.normalize(relPath).replace(/^(\.\.[\/\\])+/, "");
+    const absPath = path.resolve(process.cwd(), safePath);
+
+    if (!fs.existsSync(absPath)) {
+      return res.status(404).json({ success: false, error: "Audio file not found." });
+    }
+
+    const fileName = path.basename(absPath);
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.setHeader("Content-Type", "audio/mpeg");
+    fs.createReadStream(absPath).pipe(res);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 8. Stream audio for client-side playback
 app.get("/api/audio-stream", (req, res) => {
   try {
     const relPath = req.query.path as string;

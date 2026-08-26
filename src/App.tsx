@@ -7,6 +7,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Header } from './components/Header';
 import { AudioFilesCard } from './components/AudioFilesCard';
 import { ContextFilesCard } from './components/ContextFilesCard';
+import { VideoUploadCard } from './components/VideoUploadCard';
 import { OutputViewer } from './components/OutputViewer';
 import { AnalysisProgress } from './components/AnalysisProgress';
 import { LoginPage } from './components/LoginPage';
@@ -459,6 +460,14 @@ export default function App() {
               onUploadContext={handleUploadContext}
               onDeleteContextFile={handleDeleteContextFile}
               isUploading={isUploadingContext}
+              isAnalyzing={isAnalyzing}
+            />
+
+            <VideoUploadCard
+              onExtractedAudio={(file) => {
+                fetchAudioFiles();
+                setSelectedFile(file);
+              }}
               isAnalyzing={isAnalyzing}
             />
           </aside>
