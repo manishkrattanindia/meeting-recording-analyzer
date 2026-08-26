@@ -102,58 +102,77 @@ export default function App() {
     }
   }, [isAuthenticated, fetchAudioFiles, fetchContextFiles]);
 
-  // Handle direct audio file upload with progress tracking
+  // Handle direct audio file upload with chunked upload
   const handleFileUpload = async (file: File) => {
+    const CHUNK_SIZE = 10 * 1024 * 1024; // 10MB per chunk
     setIsUploading(true);
     setUploadProgress({ percent: 0, loaded: 0, total: file.size, speed: 0 });
     setErrorMessage(null);
 
-    const formData = new FormData();
-    formData.append('audio', file);
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    const startTime = Date.now();
 
     try {
-      const data = await new Promise<any>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        let startTime = Date.now();
-
-        xhr.upload.addEventListener('progress', (e) => {
-          if (e.lengthComputable) {
-            const percent = Math.round((e.loaded / e.total) * 100);
-            const elapsed = (Date.now() - startTime) / 1000; // seconds
-            const speed = elapsed > 0 ? e.loaded / elapsed : 0; // bytes per second
-            setUploadProgress({ percent, loaded: e.loaded, total: e.total, speed });
-          }
-        });
-
-        xhr.addEventListener('load', () => {
-          try {
-            const response = JSON.parse(xhr.responseText);
-            if (xhr.status >= 200 && xhr.status < 300 && response.success) {
-              resolve(response);
-            } else {
-              reject(new Error(response.error || 'Failed to upload audio file.'));
-            }
-          } catch {
-            reject(new Error('Invalid server response.'));
-          }
-        });
-
-        xhr.addEventListener('error', () => {
-          reject(new Error('Network error during upload.'));
-        });
-
-        xhr.addEventListener('abort', () => {
-          reject(new Error('Upload was cancelled.'));
-        });
-
-        xhr.open('POST', '/api/upload-recording');
-        xhr.setRequestHeader('Authorization', getAuthHeader());
-        xhr.send(formData);
+      // Step 1: Initialize chunked upload
+      const initRes = await authFetch('/api/chunked-upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          fileSize: file.size,
+          totalChunks,
+          fileType: 'audio',
+        }),
       });
 
+      const initData = await initRes.json();
+      if (!initRes.ok || !initData.success) {
+        throw new Error(initData.error || 'Failed to initialize upload.');
+      }
+
+      const { uploadId } = initData;
+
+      // Step 2: Upload chunks sequentially
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, file.size);
+        const chunk = file.slice(start, end);
+
+        const formData = new FormData();
+        formData.append('chunk', chunk, `chunk_${i}`);
+
+        const chunkRes = await authFetch(`/api/chunked-upload/chunk?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${i}`, {
+          method: 'POST',
+          body: formData,
+        });
+
+        const chunkData = await chunkRes.json();
+        if (!chunkRes.ok || !chunkData.success) {
+          throw new Error(chunkData.error || `Failed to upload chunk ${i + 1}/${totalChunks}.`);
+        }
+
+        const loaded = end;
+        const percent = Math.round((loaded / file.size) * 100);
+        const elapsed = (Date.now() - startTime) / 1000;
+        const speed = elapsed > 0 ? loaded / elapsed : 0;
+        setUploadProgress({ percent, loaded, total: file.size, speed });
+      }
+
+      // Step 3: Complete - reassemble into recordings/
+      const completeRes = await authFetch('/api/chunked-upload/complete-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadId }),
+      });
+
+      const completeData = await completeRes.json();
+      if (!completeRes.ok || !completeData.success) {
+        throw new Error(completeData.error || 'Failed to complete audio upload.');
+      }
+
       await fetchAudioFiles();
-      if (data.file) {
-        setSelectedFile(data.file);
+      if (completeData.file) {
+        setSelectedFile(completeData.file);
       }
     } catch (err: any) {
       console.error('File upload error:', err);

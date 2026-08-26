@@ -11,12 +11,7 @@ import {
   FolderOpen,
 } from 'lucide-react';
 
-interface VideoUploadProgress {
-  percent: number;
-  loaded: number;
-  total: number;
-  speed: number;
-}
+const CHUNK_SIZE = 10 * 1024 * 1024; // 10MB per chunk
 
 interface VideoUploadCardProps {
   onExtractedAudio: (file: AudioFileItem) => void;
@@ -29,7 +24,7 @@ export const VideoUploadCard: React.FC<VideoUploadCardProps> = ({
 }) => {
   const [isUploading, setIsUploading] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<VideoUploadProgress | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{ percent: number; loaded: number; total: number; currentChunk: number; totalChunks: number } | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [extractedFile, setExtractedFile] = useState<AudioFileItem | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -43,74 +38,90 @@ export const VideoUploadCard: React.FC<VideoUploadCardProps> = ({
     return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
   };
 
-  const formatSpeed = (bytesPerSec: number): string => {
-    if (bytesPerSec === 0) return '0 B/s';
-    return `${formatBytes(bytesPerSec)}/s`;
+  const getAuthToken = (): string => {
+    return localStorage.getItem('meeting_analyzer_token') || '';
   };
 
   const handleVideoUpload = async (file: File) => {
     setIsUploading(true);
-    setUploadProgress({ percent: 0, loaded: 0, total: file.size, speed: 0 });
     setErrorMessage(null);
     setExtractedFile(null);
 
-    const formData = new FormData();
-    formData.append('video', file);
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    setUploadProgress({ percent: 0, loaded: 0, total: file.size, currentChunk: 0, totalChunks });
 
     try {
-      const data = await new Promise<any>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        const startTime = Date.now();
-
-        xhr.upload.addEventListener('progress', (e) => {
-          if (e.lengthComputable) {
-            const percent = Math.round((e.loaded / e.total) * 100);
-            const elapsed = (Date.now() - startTime) / 1000;
-            const speed = elapsed > 0 ? e.loaded / elapsed : 0;
-            setUploadProgress({ percent, loaded: e.loaded, total: e.total, speed });
-          }
-        });
-
-        xhr.upload.addEventListener('load', () => {
-          // Upload done, now server is extracting audio
-          setIsUploading(false);
-          setUploadProgress(null);
-          setIsExtracting(true);
-        });
-
-        xhr.addEventListener('load', () => {
-          try {
-            const response = JSON.parse(xhr.responseText);
-            if (xhr.status >= 200 && xhr.status < 300 && response.success) {
-              resolve(response);
-            } else {
-              reject(new Error(response.error || 'Failed to extract audio from video.'));
-            }
-          } catch {
-            reject(new Error('Invalid server response.'));
-          }
-        });
-
-        xhr.addEventListener('error', () => {
-          reject(new Error('Network error during upload.'));
-        });
-
-        xhr.addEventListener('abort', () => {
-          reject(new Error('Upload was cancelled.'));
-        });
-
-        xhr.open('POST', '/api/upload-video');
-        const token = localStorage.getItem('meeting_analyzer_token');
-        if (token) {
-          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-        }
-        xhr.send(formData);
+      // Step 1: Initialize chunked upload
+      const initRes = await fetch('/api/chunked-upload/init', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${getAuthToken()}`,
+        },
+        body: JSON.stringify({
+          fileName: file.name,
+          fileSize: file.size,
+          totalChunks,
+          fileType: 'video',
+        }),
       });
 
-      // Extraction complete
-      if (data.file) {
-        setExtractedFile(data.file);
-        onExtractedAudio(data.file);
+      const initData = await initRes.json();
+      if (!initRes.ok || !initData.success) {
+        throw new Error(initData.error || 'Failed to initialize upload.');
+      }
+
+      const { uploadId } = initData;
+
+      // Step 2: Upload chunks sequentially
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, file.size);
+        const chunk = file.slice(start, end);
+
+        const formData = new FormData();
+        formData.append('chunk', chunk, `chunk_${i}`);
+
+        const chunkRes = await fetch(`/api/chunked-upload/chunk?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${i}`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${getAuthToken()}`,
+          },
+          body: formData,
+        });
+
+        const chunkData = await chunkRes.json();
+        if (!chunkRes.ok || !chunkData.success) {
+          throw new Error(chunkData.error || `Failed to upload chunk ${i + 1}/${totalChunks}.`);
+        }
+
+        const loaded = end;
+        const percent = Math.round((loaded / file.size) * 100);
+        setUploadProgress({ percent, loaded, total: file.size, currentChunk: i + 1, totalChunks });
+      }
+
+      // Step 3: Complete upload - trigger reassembly and extraction
+      setIsUploading(false);
+      setUploadProgress(null);
+      setIsExtracting(true);
+
+      const completeRes = await fetch('/api/chunked-upload/complete-video', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${getAuthToken()}`,
+        },
+        body: JSON.stringify({ uploadId }),
+      });
+
+      const completeData = await completeRes.json();
+      if (!completeRes.ok || !completeData.success) {
+        throw new Error(completeData.error || 'Failed to extract audio from video.');
+      }
+
+      if (completeData.file) {
+        setExtractedFile(completeData.file);
+        onExtractedAudio(completeData.file);
       }
     } catch (err: any) {
       console.error('Video upload error:', err);
@@ -163,7 +174,7 @@ export const VideoUploadCard: React.FC<VideoUploadCardProps> = ({
 
   const handleDownload = () => {
     if (!extractedFile) return;
-    const token = localStorage.getItem('meeting_analyzer_token') || '';
+    const token = getAuthToken();
     const url = `/api/download-audio?path=${encodeURIComponent(extractedFile.relativePath)}&token=${encodeURIComponent(token)}`;
     const a = document.createElement('a');
     a.href = url;
@@ -228,7 +239,7 @@ export const VideoUploadCard: React.FC<VideoUploadCardProps> = ({
               <span>{formatBytes(uploadProgress.loaded)} / {formatBytes(uploadProgress.total)}</span>
             </div>
             <p className="text-xs text-slate-500 text-center">
-              Speed: <span className="font-medium text-slate-700">{formatSpeed(uploadProgress.speed)}</span>
+              Chunk {uploadProgress.currentChunk}/{uploadProgress.totalChunks} uploading
             </p>
           </div>
         </div>
@@ -238,7 +249,7 @@ export const VideoUploadCard: React.FC<VideoUploadCardProps> = ({
             <Loader2 className="w-6 h-6 animate-spin text-purple-600" />
           </div>
           <h3 className="text-sm font-bold text-slate-900 mb-1">Extracting Audio...</h3>
-          <p className="text-xs text-slate-500">Converting video to MP3 using FFmpeg</p>
+          <p className="text-xs text-slate-500">Reassembling video and converting to MP3 using FFmpeg</p>
         </div>
       ) : (
         <>
@@ -269,7 +280,7 @@ export const VideoUploadCard: React.FC<VideoUploadCardProps> = ({
                 {isDragOver ? 'Drop your video here' : 'Upload video to extract audio'}
               </h3>
               <p className="text-xs text-slate-500 max-w-xs mx-auto mb-3 leading-relaxed">
-                Upload a meeting video (<code className="text-purple-600 font-semibold font-mono">.mp4</code>, <code className="text-purple-600 font-semibold font-mono">.mov</code>, <code className="text-purple-600 font-semibold font-mono">.webm</code>, etc.) and we'll extract the audio as MP3
+                Upload a meeting video (<code className="text-purple-600 font-semibold font-mono">.mp4</code>, <code className="text-purple-600 font-semibold font-mono">.mov</code>, <code className="text-purple-600 font-semibold font-mono">.webm</code>, etc.) and we'll extract the audio as MP3. Supports large files via chunked upload.
               </p>
 
               <div className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-purple-600 shadow-xs hover:bg-slate-50 transition-colors">

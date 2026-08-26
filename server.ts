@@ -404,9 +404,10 @@ const uploadVideo = multer({
 
 // 1. Upload audio recording endpoint
 app.post("/api/upload-recording", (req, res) => {
+  console.log(`[AUDIO UPLOAD] Started - Content-Length: ${req.headers['content-length']}, Content-Type: ${req.headers['content-type']}`);
   uploadAudio.single("audio")(req, res, (err: any) => {
     if (err) {
-      console.error("Upload error:", err);
+      console.error(`[AUDIO UPLOAD] Multer error: ${err.message}`, { code: err.code, field: err.field });
       return res.status(400).json({ success: false, error: err.message || "Failed to upload audio file." });
     }
 
@@ -552,15 +553,19 @@ app.post("/api/delete-recording", (req, res) => {
 
 // 6. Upload video and extract audio
 app.post("/api/upload-video", (req, res) => {
+  console.log(`[VIDEO UPLOAD] Started - Content-Length: ${req.headers['content-length']}, Content-Type: ${req.headers['content-type']}`);
   uploadVideo.single("video")(req, res, (err: any) => {
     if (err) {
-      console.error("Video upload error:", err);
+      console.error(`[VIDEO UPLOAD] Multer error: ${err.message}`, { code: err.code, field: err.field, size: req.headers['content-length'] });
       return res.status(400).json({ success: false, error: err.message || "Failed to upload video file." });
     }
 
     if (!req.file) {
+      console.error("[VIDEO UPLOAD] No file received in request");
       return res.status(400).json({ success: false, error: "No video file was uploaded." });
     }
+
+    console.log(`[VIDEO UPLOAD] File received: ${req.file.originalname} (${formatBytes(req.file.size)}), saved to: ${req.file.path}`);
 
     const videoPath = req.file.path;
     const videoBaseName = path.basename(req.file.filename, path.extname(req.file.filename));
@@ -578,24 +583,28 @@ app.post("/api/upload-video", (req, res) => {
       audioOutputPath
     ];
 
+    console.log(`[VIDEO UPLOAD] Starting ffmpeg extraction: ${videoPath} -> ${audioOutputPath}`);
     execFile("ffmpeg", ffmpegArgs, { maxBuffer: 10 * 1024 * 1024 }, (error, _stdout, stderr) => {
       // Clean up the temp video file regardless of outcome
       try {
         if (fs.existsSync(videoPath)) {
           fs.unlinkSync(videoPath);
+          console.log(`[VIDEO UPLOAD] Cleaned up temp video: ${videoPath}`);
         }
       } catch (cleanupErr) {
-        console.error("Failed to clean up video file:", cleanupErr);
+        console.error("[VIDEO UPLOAD] Failed to clean up video file:", cleanupErr);
       }
 
       if (error) {
-        console.error("FFmpeg error:", error.message);
-        console.error("FFmpeg stderr:", stderr);
+        console.error(`[VIDEO UPLOAD] FFmpeg error: ${error.message}`);
+        console.error(`[VIDEO UPLOAD] FFmpeg stderr: ${stderr}`);
         return res.status(500).json({
           success: false,
           error: "Failed to extract audio from video. Ensure ffmpeg is installed on the server.",
         });
       }
+
+      console.log(`[VIDEO UPLOAD] FFmpeg extraction complete: ${audioOutputPath}`);
 
       // Return the extracted audio file info
       try {
@@ -626,7 +635,337 @@ app.post("/api/upload-video", (req, res) => {
   });
 });
 
-// 7. Download extracted audio file
+// 7. Chunked upload endpoints (shared for both video and audio)
+const CHUNKS_DIR = path.join(process.cwd(), "chunks_temp");
+if (!fs.existsSync(CHUNKS_DIR)) {
+  fs.mkdirSync(CHUNKS_DIR, { recursive: true });
+}
+
+// Auto-cleaner: delete chunk directories and video temp files older than 1 hour
+setInterval(() => {
+  const ONE_HOUR = 60 * 60 * 1000;
+  const now = Date.now();
+
+  // Clean chunks_temp/
+  try {
+    if (fs.existsSync(CHUNKS_DIR)) {
+      for (const dir of fs.readdirSync(CHUNKS_DIR)) {
+        const dirPath = path.join(CHUNKS_DIR, dir);
+        const stat = fs.statSync(dirPath);
+        if (now - stat.mtimeMs > ONE_HOUR) {
+          fs.rmSync(dirPath, { recursive: true, force: true });
+          console.log(`[AUTO-CLEANUP] Deleted stale chunks: ${dirPath}`);
+        }
+      }
+    }
+  } catch (err) {
+    console.error("[AUTO-CLEANUP] Error cleaning chunks_temp:", err);
+  }
+
+  // Clean videos_temp/
+  try {
+    if (fs.existsSync(VIDEOS_DIR)) {
+      for (const file of fs.readdirSync(VIDEOS_DIR)) {
+        const filePath = path.join(VIDEOS_DIR, file);
+        const stat = fs.statSync(filePath);
+        if (now - stat.mtimeMs > ONE_HOUR) {
+          fs.unlinkSync(filePath);
+          console.log(`[AUTO-CLEANUP] Deleted stale video: ${filePath}`);
+        }
+      }
+    }
+  } catch (err) {
+    console.error("[AUTO-CLEANUP] Error cleaning videos_temp:", err);
+  }
+
+  // Clean stale in-memory upload sessions
+  for (const [uploadId, upload] of chunkedUploads.entries()) {
+    if (now - upload.createdAt > ONE_HOUR) {
+      chunkedUploads.delete(uploadId);
+      console.log(`[AUTO-CLEANUP] Removed stale upload session: ${uploadId}`);
+    }
+  }
+}, 15 * 60 * 1000); // Run every 15 minutes
+
+// Track active chunked uploads in memory
+const chunkedUploads = new Map<string, { fileName: string; fileType: "video" | "audio"; totalChunks: number; receivedChunks: Set<number>; createdAt: number }>();
+
+// 7a. Initialize chunked upload (works for both video and audio)
+app.post("/api/chunked-upload/init", (req, res) => {
+  try {
+    const { fileName, fileSize, totalChunks, fileType } = req.body;
+    if (!fileName || !fileSize || !totalChunks || !fileType) {
+      return res.status(400).json({ success: false, error: "fileName, fileSize, totalChunks, and fileType are required." });
+    }
+
+    if (fileType !== "video" && fileType !== "audio") {
+      return res.status(400).json({ success: false, error: "fileType must be 'video' or 'audio'." });
+    }
+
+    const uploadId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const uploadDir = path.join(CHUNKS_DIR, uploadId);
+    fs.mkdirSync(uploadDir, { recursive: true });
+
+    chunkedUploads.set(uploadId, {
+      fileName,
+      fileType,
+      totalChunks,
+      receivedChunks: new Set(),
+      createdAt: Date.now(),
+    });
+
+    console.log(`[CHUNKED UPLOAD] Initialized: ${uploadId}, type: ${fileType}, file: ${fileName}, size: ${formatBytes(fileSize)}, chunks: ${totalChunks}`);
+
+    return res.json({ success: true, uploadId });
+  } catch (err: any) {
+    console.error("[CHUNKED UPLOAD] Init error:", err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 7b. Upload a single chunk
+const chunkUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, _file, cb) => {
+      const uploadId = req.query.uploadId as string;
+      if (!uploadId) {
+        return cb(new Error("uploadId query parameter is required"), "");
+      }
+      const uploadDir = path.join(CHUNKS_DIR, uploadId);
+      if (!fs.existsSync(uploadDir)) {
+        fs.mkdirSync(uploadDir, { recursive: true });
+      }
+      cb(null, uploadDir);
+    },
+    filename: (req, _file, cb) => {
+      const chunkIndex = req.query.chunkIndex as string;
+      cb(null, `chunk_${chunkIndex || '0'}`);
+    },
+  }),
+  limits: { fileSize: 20 * 1024 * 1024 }, // 20MB per chunk max
+});
+
+app.post("/api/chunked-upload/chunk", (req, res) => {
+  chunkUpload.single("chunk")(req, res, (err: any) => {
+    if (err) {
+      console.error(`[CHUNKED UPLOAD] Chunk error: ${err.message}`);
+      return res.status(400).json({ success: false, error: err.message });
+    }
+
+    const uploadId = req.query.uploadId as string;
+    const chunkIndex = parseInt(req.query.chunkIndex as string, 10);
+
+    if (!uploadId || isNaN(chunkIndex)) {
+      return res.status(400).json({ success: false, error: "uploadId and chunkIndex query params are required." });
+    }
+
+    const upload = chunkedUploads.get(uploadId);
+    if (!upload) {
+      return res.status(404).json({ success: false, error: "Upload session not found. It may have expired." });
+    }
+
+    upload.receivedChunks.add(chunkIndex);
+    console.log(`[CHUNKED UPLOAD] ${uploadId} - Chunk ${chunkIndex + 1}/${upload.totalChunks} received`);
+
+    return res.json({
+      success: true,
+      chunkIndex,
+      receivedChunks: upload.receivedChunks.size,
+      totalChunks: upload.totalChunks,
+    });
+  });
+});
+
+// Helper: reassemble chunks into a single file
+async function reassembleChunks(uploadId: string, outputPath: string, totalChunks: number): Promise<void> {
+  const uploadDir = path.join(CHUNKS_DIR, uploadId);
+  const writeStream = fs.createWriteStream(outputPath);
+
+  for (let i = 0; i < totalChunks; i++) {
+    const chunkPath = path.join(uploadDir, `chunk_${i}`);
+    if (!fs.existsSync(chunkPath)) {
+      writeStream.close();
+      throw new Error(`Chunk ${i} is missing.`);
+    }
+    const chunkData = fs.readFileSync(chunkPath);
+    writeStream.write(chunkData);
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    writeStream.on("finish", resolve);
+    writeStream.on("error", reject);
+    writeStream.end();
+  });
+
+  // Clean up chunk directory
+  try {
+    fs.rmSync(uploadDir, { recursive: true, force: true });
+  } catch (e) {
+    console.error(`[CHUNKED UPLOAD] Failed to clean chunks dir: ${uploadDir}`);
+  }
+}
+
+// 7c. Complete chunked upload for VIDEO - reassemble and extract audio via ffmpeg
+app.post("/api/chunked-upload/complete-video", async (req, res) => {
+  try {
+    const { uploadId } = req.body;
+    if (!uploadId) {
+      return res.status(400).json({ success: false, error: "uploadId is required." });
+    }
+
+    const upload = chunkedUploads.get(uploadId);
+    if (!upload) {
+      return res.status(404).json({ success: false, error: "Upload session not found." });
+    }
+
+    if (upload.receivedChunks.size !== upload.totalChunks) {
+      return res.status(400).json({
+        success: false,
+        error: `Missing chunks: received ${upload.receivedChunks.size}/${upload.totalChunks}`,
+      });
+    }
+
+    const ext = path.extname(upload.fileName).toLowerCase();
+    const baseName = path.basename(upload.fileName, ext).replace(/[^a-zA-Z0-9_\- ]/g, "_");
+    const videoFileName = `${baseName}${ext}`;
+    const videoPath = path.join(VIDEOS_DIR, videoFileName);
+
+    console.log(`[CHUNKED UPLOAD] ${uploadId} - Reassembling ${upload.totalChunks} chunks into video: ${videoPath}`);
+    await reassembleChunks(uploadId, videoPath, upload.totalChunks);
+    chunkedUploads.delete(uploadId);
+
+    console.log(`[CHUNKED UPLOAD] ${uploadId} - Reassembly complete (${formatBytes(fs.statSync(videoPath).size)}), starting ffmpeg`);
+
+    // Extract audio using ffmpeg
+    const audioFileName = `${baseName}_extracted.mp3`;
+    const audioOutputPath = path.join(RECORDINGS_DIR, audioFileName);
+
+    const ffmpegArgs = [
+      "-i", videoPath,
+      "-vn",
+      "-acodec", "libmp3lame",
+      "-ab", "192k",
+      "-ar", "44100",
+      "-y",
+      audioOutputPath
+    ];
+
+    execFile("ffmpeg", ffmpegArgs, { maxBuffer: 10 * 1024 * 1024 }, (error, _stdout, stderr) => {
+      // Clean up video file
+      try {
+        if (fs.existsSync(videoPath)) {
+          fs.unlinkSync(videoPath);
+          console.log(`[CHUNKED UPLOAD] Cleaned up video: ${videoPath}`);
+        }
+      } catch (cleanupErr) {
+        console.error("[CHUNKED UPLOAD] Failed to clean up video:", cleanupErr);
+      }
+
+      if (error) {
+        console.error(`[CHUNKED UPLOAD] FFmpeg error: ${error.message}`);
+        console.error(`[CHUNKED UPLOAD] FFmpeg stderr: ${stderr}`);
+        return res.status(500).json({
+          success: false,
+          error: "Failed to extract audio from video. Ensure ffmpeg is installed.",
+        });
+      }
+
+      try {
+        const stats = fs.statSync(audioOutputPath);
+        const audioExt = path.extname(audioFileName).toLowerCase();
+        const relPath = path.relative(process.cwd(), audioOutputPath);
+
+        const fileInfo: DiscoveredFile = {
+          name: audioFileName,
+          relativePath: relPath,
+          absolutePath: audioOutputPath,
+          sizeBytes: stats.size,
+          sizeFormatted: formatBytes(stats.size),
+          modifiedAt: stats.mtime.toISOString(),
+          extension: audioExt,
+          isM4a: audioExt === ".m4a",
+        };
+
+        console.log(`[CHUNKED UPLOAD] Complete! Extracted: ${audioFileName} (${fileInfo.sizeFormatted})`);
+        return res.json({
+          success: true,
+          file: fileInfo,
+          message: `Audio extracted from "${upload.fileName}" successfully.`,
+        });
+      } catch (statErr: any) {
+        return res.status(500).json({ success: false, error: statErr.message });
+      }
+    });
+  } catch (err: any) {
+    console.error("[CHUNKED UPLOAD] Complete-video error:", err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 7d. Complete chunked upload for AUDIO - reassemble directly into recordings/
+app.post("/api/chunked-upload/complete-audio", async (req, res) => {
+  try {
+    const { uploadId } = req.body;
+    if (!uploadId) {
+      return res.status(400).json({ success: false, error: "uploadId is required." });
+    }
+
+    const upload = chunkedUploads.get(uploadId);
+    if (!upload) {
+      return res.status(404).json({ success: false, error: "Upload session not found." });
+    }
+
+    if (upload.receivedChunks.size !== upload.totalChunks) {
+      return res.status(400).json({
+        success: false,
+        error: `Missing chunks: received ${upload.receivedChunks.size}/${upload.totalChunks}`,
+      });
+    }
+
+    const ext = path.extname(upload.fileName).toLowerCase();
+    const baseName = path.basename(upload.fileName, ext).replace(/[^a-zA-Z0-9_\- ]/g, "_");
+
+    // Ensure unique filename in recordings
+    let audioFileName = `${baseName}${ext}`;
+    let counter = 1;
+    while (fs.existsSync(path.join(RECORDINGS_DIR, audioFileName))) {
+      audioFileName = `${baseName}_${counter}${ext}`;
+      counter++;
+    }
+
+    const audioOutputPath = path.join(RECORDINGS_DIR, audioFileName);
+
+    console.log(`[CHUNKED UPLOAD] ${uploadId} - Reassembling ${upload.totalChunks} chunks into audio: ${audioOutputPath}`);
+    await reassembleChunks(uploadId, audioOutputPath, upload.totalChunks);
+    chunkedUploads.delete(uploadId);
+
+    const stats = fs.statSync(audioOutputPath);
+    const relPath = path.relative(process.cwd(), audioOutputPath);
+
+    const fileInfo: DiscoveredFile = {
+      name: audioFileName,
+      relativePath: relPath,
+      absolutePath: audioOutputPath,
+      sizeBytes: stats.size,
+      sizeFormatted: formatBytes(stats.size),
+      modifiedAt: stats.mtime.toISOString(),
+      extension: ext,
+      isM4a: ext === ".m4a",
+    };
+
+    console.log(`[CHUNKED UPLOAD] Audio complete! Saved: ${audioFileName} (${fileInfo.sizeFormatted})`);
+    return res.json({
+      success: true,
+      file: fileInfo,
+      message: `Audio file "${audioFileName}" uploaded successfully.`,
+    });
+  } catch (err: any) {
+    console.error("[CHUNKED UPLOAD] Complete-audio error:", err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 8. Download extracted audio file
 app.get("/api/download-audio", (req, res) => {
   try {
     const relPath = req.query.path as string;
